@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { AppWindow, ArrowsClockwise, Camera, Copy, Desktop, DownloadSimple, FolderOpen, GearSix, HardDrives, Keyboard, MagnifyingGlass, PlayCircle, Plus, Warning, X } from "@phosphor-icons/react"
-import { confirm, open } from "@tauri-apps/plugin-dialog"
+import { confirm, message, open } from "@tauri-apps/plugin-dialog"
 import { DesktopFrameControlPanel } from "@/components/dustdesk/desktop-frame-control-panel"
 import { ShortcutInput, useShortcutDraft } from "@/components/dustdesk/shortcut-input"
 import { Badge } from "@/components/ui/badge"
@@ -281,7 +281,10 @@ export function SettingsPage() {
       const directory = { data: snapshot.data_dir, organizer: snapshot.organizer_root, launchers: snapshot.launchers_root }[target]
       setDirectorySuccess(`${runtimeDirectoryLabel(target)}已修改为 ${directory}`)
     } catch (reason) {
-      setDirectoryError(reason instanceof Error ? reason.message : String(reason))
+      const text = reason instanceof Error ? reason.message : String(reason)
+      setDirectoryError(text)
+      // The text below the cards is easy to miss, and a refused folder looks like nothing happened.
+      void message(text, { title: `${runtimeDirectoryLabel(target)}修改失败`, kind: "error" }).catch(() => undefined)
     } finally {
       migrationInFlightRef.current = false
       setMigrationProgress(null)

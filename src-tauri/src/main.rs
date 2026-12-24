@@ -5,9 +5,11 @@ mod desktop_edge_hide;
 mod desktop_item_actions;
 mod file_dialog_assist;
 mod models;
+mod runtime_directory_guard;
 mod screenshot;
 mod store;
 mod system_icon;
+mod transfer_durability;
 mod update_notice;
 #[cfg(windows)]
 mod windows_show_desktop;
@@ -280,6 +282,10 @@ struct RuntimeMigrationJournal {
     /// data lives in the new root and the migration may only roll forward.
     #[serde(default)]
     renamed: bool,
+    /// Items directly in the old root that are not DustDesk's. They stay where they are, and so
+    /// does the old root.
+    #[serde(default)]
+    kept_entries: Vec<PathBuf>,
 }
 
 const RUNTIME_MIGRATION_MODE_COPY: &str = "copy";
@@ -2073,7 +2079,16 @@ fn update_runtime_directory_locked(target: String, path: String) -> Result<(), S
     }
 
     let old_store = AppStore::open().map_err(to_message)?;
-    let requested_path = PathBuf::from(path);
+    let current_root = match target.as_str() {
+        "data" => old_store.data_dir(),
+        "launchers" => old_store.launchers_root(),
+        _ => old_store.organizer_root(),
+    };
+    let requested_path = runtime_directory_guard::resolve_selected_directory(
+        &target,
+        Path::new(path),
+        &current_root,
+    )?;
     validate_runtime_directory_target(&target, &requested_path, &old_store)?;
 
     let prospective_store = old_store
@@ -2092,6 +2107,35 @@ fn update_runtime_directory_locked(target: String, path: String) -> Result<(), S
     // must use the plain form that `AppStore::open()` reports, or they will not match later.
     let journal_path = |path: PathBuf| store::without_verbatim_prefix(&path).display().to_string();
 
+    let old_root = PathBuf::from(journal_path(current_root));
+    let own_names = match target.as_str() {
+        "data" => Some(runtime_directory_guard::data_entries()),
+        "organizer" => Some(runtime_directory_guard::organizer_entries(
+            &old_root,
+            &old_store.load_config_strict().map_err(to_message)?,
+            AppDesktopOrganizationRestartPersistence.load()?.as_ref(),
+        )),
+        // Every item in the launcher directory is shown as a launcher.
+        _ => None,
+    };
+    let kept_entries = match own_names {
+        Some(names) if !same_path_for_move(&old_root, &requested_path) => {
+            runtime_directory_guard::foreign_entries(&old_root, &names)?
+        }
+        _ => Vec::new(),
+    };
+    runtime_directory_guard::ensure_target_outside_foreign(&requested_path, &kept_entries)?;
+    if !kept_entries.is_empty() {
+        append_desktop_diagnostic(
+            "runtime_migration_foreign_items_kept",
+            &format!(
+                "target={target} root=\"{}\" count={}",
+                diagnostic_value(&old_root.display().to_string()),
+                kept_entries.len()
+            ),
+        );
+    }
+
     let journal = RuntimeMigrationJournal {
         target,
         phase: "prepared".to_owned(),
@@ -2104,6 +2148,7 @@ fn update_runtime_directory_locked(target: String, path: String) -> Result<(), S
         new_launchers_root: journal_path(prospective_store.launchers_root()),
         mode: default_runtime_migration_mode(),
         renamed: false,
+        kept_entries,
     };
     match start_runtime_migration_with(
         journal,
@@ -2633,6 +2678,12 @@ fn check_runtime_migration_rename_eligible(
         return Err("存在未恢复的收纳传输记录".to_owned());
     }
     let (source, target) = runtime_migration_primary_pair(journal);
+    if !journal.kept_entries.is_empty() {
+        return Err("原目录中有不属于 DustDesk 的内容".to_owned());
+    }
+    if runtime_directory_guard::is_protected_folder(&source) {
+        return Err("原目录是系统文件夹，不能整体改名".to_owned());
+    }
     if paths_overlap(&source, &target) {
         return Err("新旧目录互相包含".to_owned());
     }
@@ -2886,9 +2937,10 @@ fn runtime_migration_phase_index(phase: &str) -> usize {
 fn copy_and_verify_runtime_migration(journal: &RuntimeMigrationJournal) -> Result<(), String> {
     let pairs = runtime_migration_copy_pairs(journal);
     report_runtime_migration_progress(|progress| progress.begin_phase("scanning", 0, 0));
-    let (bytes_total, files_total) = runtime_migration_source_totals(&pairs, |bytes, files| {
-        report_runtime_migration_progress(|progress| progress.set_scanned(bytes, files));
-    });
+    let (bytes_total, files_total) =
+        runtime_migration_source_totals(&pairs, &journal.kept_entries, |bytes, files| {
+            report_runtime_migration_progress(|progress| progress.set_scanned(bytes, files));
+        });
     set_runtime_migration_copy_totals(Some((bytes_total, files_total)));
     report_runtime_migration_progress(|progress| {
         progress.set_scanned(bytes_total, files_total);
@@ -2901,20 +2953,28 @@ fn copy_and_verify_runtime_migration(journal: &RuntimeMigrationJournal) -> Resul
         progress.begin_phase("verifying", bytes_total, files_total);
     });
     verify_runtime_migration_contents(journal)?;
+    // Later phases delete the old folder after a structure check, which cannot see lost data. So
+    // the copies must be on disk before the journal may record them as copied. A crash before that
+    // compares everything again.
+    report_runtime_migration_progress(|progress| progress.set_current("正在写入磁盘"));
+    for (source, target) in &pairs {
+        transfer_durability::flush_copied_contents(source, target, &journal.kept_entries)
+            .map_err(|error| format!("新目录未能写入磁盘，已保留旧目录：{error}"))?;
+    }
     report_runtime_migration_progress(RuntimeMigrationProgress::finish_phase);
     Ok(())
 }
 
 fn copy_runtime_migration_contents(journal: &RuntimeMigrationJournal) -> Result<(), String> {
     for (source, target) in runtime_migration_copy_pairs(journal) {
-        copy_directory_contents_preserving_source(&source, &target)?;
+        copy_directory_contents_except(&source, &target, &journal.kept_entries)?;
     }
     Ok(())
 }
 
 fn verify_runtime_migration_contents(journal: &RuntimeMigrationJournal) -> Result<(), String> {
     for (source, target) in runtime_migration_copy_pairs(journal) {
-        verify_directory_contents_contained(&source, &target)?;
+        verify_directory_contents_except(&source, &target, &journal.kept_entries)?;
     }
     Ok(())
 }
@@ -2922,13 +2982,16 @@ fn verify_runtime_migration_contents(journal: &RuntimeMigrationJournal) -> Resul
 fn cleanup_runtime_migration_sources(journal: &RuntimeMigrationJournal) -> Result<(), String> {
     let pairs = runtime_migration_copy_pairs(journal);
     if active_runtime_migration_progress().is_some() {
-        let (bytes_total, files_total) = runtime_migration_source_totals(&pairs, |_, _| {});
+        let (bytes_total, files_total) =
+            runtime_migration_source_totals(&pairs, &journal.kept_entries, |_, _| {});
         report_runtime_migration_progress(|progress| {
             progress.begin_phase("cleaning", bytes_total, files_total)
         });
     }
     for (source, target) in pairs {
-        remove_verified_directory_contents(&source, &target)?;
+        let keep_root = !journal.kept_entries.is_empty()
+            || runtime_directory_guard::is_protected_folder(&source);
+        remove_verified_contents_except(&source, &target, &journal.kept_entries, keep_root)?;
     }
     report_runtime_migration_progress(RuntimeMigrationProgress::finish_phase);
     Ok(())
@@ -3837,6 +3900,7 @@ fn transfer_tree_totals(path: &Path) -> (u64, u64) {
 /// Total bytes and files of the migration sources, read from metadata only.
 fn runtime_migration_source_totals(
     pairs: &[(PathBuf, PathBuf)],
+    kept: &[PathBuf],
     mut on_progress: impl FnMut(u64, u64),
 ) -> (u64, u64) {
     let mut totals = (0u64, 0u64);
@@ -3844,11 +3908,16 @@ fn runtime_migration_source_totals(
         if same_path_for_move(source, target) {
             continue;
         }
-        visit_transfer_tree_files(source, &mut |len| {
-            totals.0 = totals.0.saturating_add(len);
-            totals.1 += 1;
-            on_progress(totals.0, totals.1);
-        });
+        for entry in fs::read_dir(source).into_iter().flatten().flatten() {
+            if kept.contains(&entry.path()) {
+                continue;
+            }
+            visit_transfer_tree_files(&entry.path(), &mut |len| {
+                totals.0 = totals.0.saturating_add(len);
+                totals.1 += 1;
+                on_progress(totals.0, totals.1);
+            });
+        }
     }
     totals
 }
@@ -7017,6 +7086,15 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
 }
 
 fn copy_directory_contents_preserving_source(source: &Path, target: &Path) -> Result<(), String> {
+    copy_directory_contents_except(source, target, &[])
+}
+
+/// Copies everything except the `kept` items directly in `source`.
+fn copy_directory_contents_except(
+    source: &Path,
+    target: &Path,
+    kept: &[PathBuf],
+) -> Result<(), String> {
     let source_metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -7049,6 +7127,9 @@ fn copy_directory_contents_preserving_source(source: &Path, target: &Path) -> Re
     for entry in fs::read_dir(source).map_err(to_message)? {
         let entry = entry.map_err(to_message)?;
         let source_path = entry.path();
+        if kept.contains(&source_path) {
+            continue;
+        }
         let target_path = target.join(entry.file_name());
         let source_metadata = fs::symlink_metadata(&source_path).map_err(to_message)?;
         validate_transfer_metadata(&source_path, &source_metadata)?;
@@ -7090,6 +7171,14 @@ fn copy_directory_contents_preserving_source(source: &Path, target: &Path) -> Re
 }
 
 fn verify_directory_contents_contained(source: &Path, target: &Path) -> Result<(), String> {
+    verify_directory_contents_except(source, target, &[])
+}
+
+fn verify_directory_contents_except(
+    source: &Path,
+    target: &Path,
+    kept: &[PathBuf],
+) -> Result<(), String> {
     if same_path_for_move(source, target) {
         return Ok(());
     }
@@ -7108,6 +7197,9 @@ fn verify_directory_contents_contained(source: &Path, target: &Path) -> Result<(
     for entry in fs::read_dir(source).map_err(to_message)? {
         let entry = entry.map_err(to_message)?;
         let source_path = entry.path();
+        if kept.contains(&source_path) {
+            continue;
+        }
         let target_path = target.join(entry.file_name());
         let source_metadata = fs::symlink_metadata(&source_path).map_err(to_message)?;
         let target_metadata = fs::symlink_metadata(&target_path).map_err(|error| {
@@ -7198,6 +7290,16 @@ fn remove_empty_migrated_directory(path: &Path) -> io::Result<()> {
 }
 
 fn remove_verified_directory_contents(source: &Path, target: &Path) -> Result<(), String> {
+    remove_verified_contents_except(source, target, &[], false)
+}
+
+/// Removes migrated items but not the `kept` ones; `keep_root` also leaves `source` itself.
+fn remove_verified_contents_except(
+    source: &Path,
+    target: &Path,
+    kept: &[PathBuf],
+    keep_root: bool,
+) -> Result<(), String> {
     if same_path_for_move(source, target) || !source.exists() {
         return Ok(());
     }
@@ -7208,6 +7310,9 @@ fn remove_verified_directory_contents(source: &Path, target: &Path) -> Result<()
     for entry in fs::read_dir(source).map_err(to_message)? {
         let entry = entry.map_err(to_message)?;
         let source_path = entry.path();
+        if kept.contains(&source_path) {
+            continue;
+        }
         let target_path = target.join(entry.file_name());
         let source_metadata = fs::symlink_metadata(&source_path).map_err(to_message)?;
         let target_metadata = fs::symlink_metadata(&target_path).map_err(|error| {
@@ -7242,6 +7347,9 @@ fn remove_verified_directory_contents(source: &Path, target: &Path) -> Result<()
         report_runtime_migration_progress(|progress| progress.add_done(removed.0, removed.1));
     }
 
+    if keep_root {
+        return Ok(());
+    }
     match remove_empty_migrated_directory(source) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -8779,9 +8887,12 @@ fn transfer_reserved_path_via_staging(
         )
         .map_err(|error| format!("提交临时迁移目录失败：{error}"))?;
         committed = true;
+        // Flushing opens the destination for writing, which the commit handle does not share.
+        drop(staging_commit_root.take());
         if remove_source {
             if let Some(quarantine) = quarantine.as_deref_mut() {
                 quarantine.destination_committed = true;
+                transfer_durability::mark_copied_by_this_process(&quarantine.journal_path);
                 if let Err(error) = quarantine.mark_committed() {
                     eprintln!(
                         "failed to persist committed transfer marker for {}: {error}",
@@ -8792,7 +8903,13 @@ fn transfer_reserved_path_via_staging(
                 }
                 #[cfg(test)]
                 {
-                    if let Err(error) = quarantine.mark_cleanup_started() {
+                    if let Err(error) = transfer_durability::ensure_destination_durable(
+                        &quarantine.journal_path,
+                        source,
+                        destination,
+                    )
+                    .and_then(|()| quarantine.mark_cleanup_started())
+                    {
                         eprintln!(
                             "failed to persist transfer cleanup marker for {}: {error}",
                             quarantine.original.display()
@@ -8812,12 +8929,21 @@ fn transfer_reserved_path_via_staging(
                 {
                     drop(locked_source);
                     let journal_path = quarantine.journal_path.clone();
+                    let payload = quarantine.payload.clone();
+                    let destination = quarantine.destination.clone();
                     if let Err(error) = std::thread::Builder::new()
                         .name("dustdesk-transfer-cleanup".to_owned())
                         .spawn(move || {
-                            if let Err(error) =
+                            // The slow flush runs without the recovery lock, so later desktop
+                            // operations do not wait for it.
+                            if let Err(error) = transfer_durability::ensure_destination_durable(
+                                &journal_path,
+                                &payload,
+                                &destination,
+                            )
+                            .and_then(|()| {
                                 recover_transfer_quarantine_journal_serialized(&journal_path)
-                            {
+                            }) {
                                 eprintln!(
                                     "failed to cleanup committed transfer quarantine {}: {error}",
                                     journal_path.display()
@@ -8830,7 +8956,7 @@ fn transfer_reserved_path_via_staging(
                 }
                 Ok(())
             } else {
-                delete_locked_source_tree(locked_source)
+                transfer_durability::delete_source_when_durable(locked_source, source, destination)
             }
         } else {
             drop(locked_source);
@@ -9244,6 +9370,9 @@ fn recover_transfer_quarantine_journals_filtered_strict(
     defer_committed_cleanup: bool,
     related_paths: Option<&[PathBuf]>,
 ) -> Result<(), String> {
+    if !defer_committed_cleanup {
+        transfer_durability::wait_for_deferred_sources(related_paths);
+    }
     let _guard = TRANSFER_RECOVERY_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -9352,14 +9481,17 @@ fn recover_transfer_quarantine_journal_with_mode(
         }
         if quarantine.payload.exists() {
             if !cleanup_started {
-                verify_copied_path_shape(&quarantine.payload, &quarantine.destination).map_err(
-                    |error| {
-                        format!(
-                            "提交后的目标复核失败，已保留隔离源 {}：{error}",
-                            quarantine.container.display()
-                        )
-                    },
-                )?;
+                transfer_durability::ensure_destination_durable(
+                    journal_path,
+                    &quarantine.payload,
+                    &quarantine.destination,
+                )
+                .map_err(|error| {
+                    format!(
+                        "提交后的目标复核失败，已保留隔离源 {}：{error}",
+                        quarantine.container.display()
+                    )
+                })?;
                 quarantine.mark_cleanup_started()?;
             }
             delete_transfer_quarantine_payload(&quarantine.payload)?;
@@ -9386,6 +9518,17 @@ fn recover_transfer_quarantine_journal_with_mode(
         if defer_committed_cleanup {
             return Ok(());
         }
+        transfer_durability::ensure_destination_durable(
+            journal_path,
+            &quarantine.payload,
+            &quarantine.destination,
+        )
+        .map_err(|error| {
+            format!(
+                "提交后的目标复核失败，已保留隔离源 {}：{error}",
+                quarantine.container.display()
+            )
+        })?;
         quarantine.mark_cleanup_started()?;
         delete_transfer_quarantine_payload(&quarantine.payload)?;
         quarantine.source_deleted = true;
@@ -9402,6 +9545,7 @@ fn delete_transfer_quarantine_payload(path: &Path) -> Result<(), String> {
 
 fn cleanup_transfer_staging_dirs(store: &AppStore, minimum_age: Duration) {
     for root in desktop_roots() {
+        transfer_durability::restore_orphaned_sources(&root);
         let removed = cleanup_stale_transfer_staging_dirs(&root, minimum_age);
         if removed > 0 {
             notify_shell_directory_updated(&root);
@@ -9420,6 +9564,7 @@ fn cleanup_transfer_staging_dirs(store: &AppStore, minimum_age: Duration) {
             if !path.is_dir() {
                 continue;
             }
+            transfer_durability::restore_orphaned_sources(&path);
             let removed = cleanup_stale_transfer_staging_dirs(&path, minimum_age);
             if removed > 0 {
                 notify_shell_directory_updated(&path);
@@ -13057,6 +13202,63 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn committed_quarantine_repairs_zeroed_destination_before_deleting_source() {
+        let root = unique_test_dir("dustdesk-zeroed-committed-destination");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::create_dir_all(&source).expect("create source");
+        fs::write(source.join("important.docx"), b"original data").expect("write source");
+
+        let quarantine =
+            QuarantinedTransferSource::reserve(&source, &destination).expect("reserve quarantine");
+        fs::create_dir_all(&destination).expect("create destination");
+        copy_dir_recursive(&quarantine.payload, &destination).expect("copy quarantined source");
+        quarantine
+            .mark_committed()
+            .expect("mark destination committed");
+        // A power loss after the commit: size and modified time survive, the data does not.
+        let copy = destination.join("important.docx");
+        let modified = fs::metadata(&copy).unwrap().modified().unwrap();
+        fs::write(&copy, [0u8; 13]).expect("zero destination");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .and_then(|file| file.set_modified(modified))
+            .expect("keep modified time");
+        let journal_path = quarantine.journal_path.clone();
+        drop(quarantine);
+
+        recover_transfer_quarantine_journal(&journal_path).expect("recover after power loss");
+
+        assert_eq!(
+            fs::read(&copy).expect("read repaired destination"),
+            b"original data"
+        );
+        assert!(!source.exists());
+        assert!(!journal_path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn single_file_move_leaves_no_internal_items() {
+        let root = unique_test_dir("dustdesk-single-file-move");
+        let source = root.join("large.bin");
+        let destination = root.join("moved.bin");
+        let content = vec![5u8; 5 * 1024 * 1024 + 1];
+        fs::create_dir_all(&root).expect("create test root");
+        fs::write(&source, &content).expect("write source");
+
+        move_path_via_staging(&source, &destination).expect("move file");
+
+        assert!(!source.exists());
+        assert!(fs::read(&destination).expect("read moved file") == content);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn staged_move_keeps_source_when_copy_verification_fails() {
         let root = unique_test_dir("dustdesk-staged-move-failure");
@@ -16275,6 +16477,7 @@ fn setup_system_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    transfer_durability::record_app_start();
     install_persistent_panic_hook();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -17214,6 +17417,7 @@ mod runtime_migration_tests {
             new_launchers_root: "X:\\DustDesk\\Launchers".to_owned(),
             mode: default_runtime_migration_mode(),
             renamed: false,
+            kept_entries: Vec::new(),
         }
     }
 
@@ -17905,6 +18109,53 @@ mod runtime_migration_tests {
             );
         }
         assert!(!source.exists(), "old root cleaned after verified copy");
+        assert!(persistence.stored().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The old root is a folder like Downloads that also holds the user's own files.
+    #[test]
+    fn foreign_items_and_the_old_root_survive_a_migration() {
+        let (root, source, target) = rename_fixture("dustdesk-runtime-foreign");
+        let organized = tree_contents(&source);
+        let own_names = fs::read_dir(&source)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_lowercase())
+            .collect();
+        fs::write(source.join("invoice.pdf"), b"mine").expect("write foreign file");
+        fs::create_dir_all(source.join("Programs").join("empty")).expect("create foreign folder");
+        fs::write(source.join("Programs").join("setup.exe"), b"setup").expect("write setup");
+        let mut journal = organizer_journal("prepared", &source, &target);
+        journal.kept_entries =
+            runtime_directory_guard::foreign_entries(&source, &own_names).expect("find foreign");
+        assert_eq!(journal.kept_entries.len(), 2);
+        let persistence = FakeJournalPersistence::default();
+        let steps = FakeSteps {
+            allow_rename: true,
+            real_copy: true,
+            real_cleanup: true,
+            ..FakeSteps::default()
+        };
+
+        let outcome = start_runtime_migration_with(
+            journal,
+            &persistence,
+            &steps,
+            probe_runtime_directory_writable,
+        )
+        .expect("migrate own items");
+
+        assert_eq!(outcome, RuntimeMigrationOutcome::Completed);
+        assert!(!steps.calls().contains(&"rename"), "{:?}", steps.calls());
+        assert_eq!(tree_contents(&target), organized);
+        assert_eq!(
+            tree_contents(&source),
+            BTreeMap::from([
+                (PathBuf::from("invoice.pdf"), b"mine".to_vec()),
+                (Path::new("Programs").join("setup.exe"), b"setup".to_vec()),
+            ])
+        );
+        assert!(source.join("Programs").join("empty").is_dir());
         assert!(persistence.stored().is_none());
         let _ = fs::remove_dir_all(root);
     }

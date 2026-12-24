@@ -8,6 +8,7 @@ mod models;
 mod screenshot;
 mod store;
 mod system_icon;
+mod transfer_durability;
 mod update_notice;
 #[cfg(windows)]
 mod windows_show_desktop;
@@ -8779,9 +8780,12 @@ fn transfer_reserved_path_via_staging(
         )
         .map_err(|error| format!("提交临时迁移目录失败：{error}"))?;
         committed = true;
+        // Flushing opens the destination for writing, which the commit handle does not share.
+        drop(staging_commit_root.take());
         if remove_source {
             if let Some(quarantine) = quarantine.as_deref_mut() {
                 quarantine.destination_committed = true;
+                transfer_durability::mark_copied_by_this_process(&quarantine.journal_path);
                 if let Err(error) = quarantine.mark_committed() {
                     eprintln!(
                         "failed to persist committed transfer marker for {}: {error}",
@@ -8792,7 +8796,13 @@ fn transfer_reserved_path_via_staging(
                 }
                 #[cfg(test)]
                 {
-                    if let Err(error) = quarantine.mark_cleanup_started() {
+                    if let Err(error) = transfer_durability::ensure_destination_durable(
+                        &quarantine.journal_path,
+                        source,
+                        destination,
+                    )
+                    .and_then(|()| quarantine.mark_cleanup_started())
+                    {
                         eprintln!(
                             "failed to persist transfer cleanup marker for {}: {error}",
                             quarantine.original.display()
@@ -8812,12 +8822,21 @@ fn transfer_reserved_path_via_staging(
                 {
                     drop(locked_source);
                     let journal_path = quarantine.journal_path.clone();
+                    let payload = quarantine.payload.clone();
+                    let destination = quarantine.destination.clone();
                     if let Err(error) = std::thread::Builder::new()
                         .name("dustdesk-transfer-cleanup".to_owned())
                         .spawn(move || {
-                            if let Err(error) =
+                            // The slow flush runs without the recovery lock, so later desktop
+                            // operations do not wait for it.
+                            if let Err(error) = transfer_durability::ensure_destination_durable(
+                                &journal_path,
+                                &payload,
+                                &destination,
+                            )
+                            .and_then(|()| {
                                 recover_transfer_quarantine_journal_serialized(&journal_path)
-                            {
+                            }) {
                                 eprintln!(
                                     "failed to cleanup committed transfer quarantine {}: {error}",
                                     journal_path.display()
@@ -8830,7 +8849,7 @@ fn transfer_reserved_path_via_staging(
                 }
                 Ok(())
             } else {
-                delete_locked_source_tree(locked_source)
+                transfer_durability::delete_source_when_durable(locked_source, source, destination)
             }
         } else {
             drop(locked_source);
@@ -9244,6 +9263,9 @@ fn recover_transfer_quarantine_journals_filtered_strict(
     defer_committed_cleanup: bool,
     related_paths: Option<&[PathBuf]>,
 ) -> Result<(), String> {
+    if !defer_committed_cleanup {
+        transfer_durability::wait_for_deferred_sources(related_paths);
+    }
     let _guard = TRANSFER_RECOVERY_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -9352,14 +9374,17 @@ fn recover_transfer_quarantine_journal_with_mode(
         }
         if quarantine.payload.exists() {
             if !cleanup_started {
-                verify_copied_path_shape(&quarantine.payload, &quarantine.destination).map_err(
-                    |error| {
-                        format!(
-                            "提交后的目标复核失败，已保留隔离源 {}：{error}",
-                            quarantine.container.display()
-                        )
-                    },
-                )?;
+                transfer_durability::ensure_destination_durable(
+                    journal_path,
+                    &quarantine.payload,
+                    &quarantine.destination,
+                )
+                .map_err(|error| {
+                    format!(
+                        "提交后的目标复核失败，已保留隔离源 {}：{error}",
+                        quarantine.container.display()
+                    )
+                })?;
                 quarantine.mark_cleanup_started()?;
             }
             delete_transfer_quarantine_payload(&quarantine.payload)?;
@@ -9386,6 +9411,17 @@ fn recover_transfer_quarantine_journal_with_mode(
         if defer_committed_cleanup {
             return Ok(());
         }
+        transfer_durability::ensure_destination_durable(
+            journal_path,
+            &quarantine.payload,
+            &quarantine.destination,
+        )
+        .map_err(|error| {
+            format!(
+                "提交后的目标复核失败，已保留隔离源 {}：{error}",
+                quarantine.container.display()
+            )
+        })?;
         quarantine.mark_cleanup_started()?;
         delete_transfer_quarantine_payload(&quarantine.payload)?;
         quarantine.source_deleted = true;
@@ -9402,6 +9438,7 @@ fn delete_transfer_quarantine_payload(path: &Path) -> Result<(), String> {
 
 fn cleanup_transfer_staging_dirs(store: &AppStore, minimum_age: Duration) {
     for root in desktop_roots() {
+        transfer_durability::restore_orphaned_sources(&root);
         let removed = cleanup_stale_transfer_staging_dirs(&root, minimum_age);
         if removed > 0 {
             notify_shell_directory_updated(&root);
@@ -9420,6 +9457,7 @@ fn cleanup_transfer_staging_dirs(store: &AppStore, minimum_age: Duration) {
             if !path.is_dir() {
                 continue;
             }
+            transfer_durability::restore_orphaned_sources(&path);
             let removed = cleanup_stale_transfer_staging_dirs(&path, minimum_age);
             if removed > 0 {
                 notify_shell_directory_updated(&path);
@@ -13057,6 +13095,63 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn committed_quarantine_repairs_zeroed_destination_before_deleting_source() {
+        let root = unique_test_dir("dustdesk-zeroed-committed-destination");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::create_dir_all(&source).expect("create source");
+        fs::write(source.join("important.docx"), b"original data").expect("write source");
+
+        let quarantine =
+            QuarantinedTransferSource::reserve(&source, &destination).expect("reserve quarantine");
+        fs::create_dir_all(&destination).expect("create destination");
+        copy_dir_recursive(&quarantine.payload, &destination).expect("copy quarantined source");
+        quarantine
+            .mark_committed()
+            .expect("mark destination committed");
+        // A power loss after the commit: size and modified time survive, the data does not.
+        let copy = destination.join("important.docx");
+        let modified = fs::metadata(&copy).unwrap().modified().unwrap();
+        fs::write(&copy, [0u8; 13]).expect("zero destination");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .and_then(|file| file.set_modified(modified))
+            .expect("keep modified time");
+        let journal_path = quarantine.journal_path.clone();
+        drop(quarantine);
+
+        recover_transfer_quarantine_journal(&journal_path).expect("recover after power loss");
+
+        assert_eq!(
+            fs::read(&copy).expect("read repaired destination"),
+            b"original data"
+        );
+        assert!(!source.exists());
+        assert!(!journal_path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn single_file_move_leaves_no_internal_items() {
+        let root = unique_test_dir("dustdesk-single-file-move");
+        let source = root.join("large.bin");
+        let destination = root.join("moved.bin");
+        let content = vec![5u8; 5 * 1024 * 1024 + 1];
+        fs::create_dir_all(&root).expect("create test root");
+        fs::write(&source, &content).expect("write source");
+
+        move_path_via_staging(&source, &destination).expect("move file");
+
+        assert!(!source.exists());
+        assert!(fs::read(&destination).expect("read moved file") == content);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn staged_move_keeps_source_when_copy_verification_fails() {
         let root = unique_test_dir("dustdesk-staged-move-failure");
@@ -16275,6 +16370,7 @@ fn setup_system_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn main() {
+    transfer_durability::record_app_start();
     install_persistent_panic_hook();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {

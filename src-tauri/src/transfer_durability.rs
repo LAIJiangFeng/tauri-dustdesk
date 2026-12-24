@@ -106,8 +106,13 @@ pub(super) fn flush_copied_path(source: &Path, destination: &Path) -> Result<(),
 }
 
 /// Writes the copies of everything below the folder `source` to disk. Unlike `flush_copied_path`
-/// it ignores items that exist only in `target`, which may be a folder already in use.
-pub(super) fn flush_copied_contents(source: &Path, target: &Path) -> Result<(), String> {
+/// it ignores items that exist only in `target`, which may be a folder already in use, and the
+/// `kept` items of `source`, which are not copied.
+pub(super) fn flush_copied_contents(
+    source: &Path,
+    target: &Path,
+    kept: &[PathBuf],
+) -> Result<(), String> {
     if super::same_path_for_move(source, target) {
         return Ok(());
     }
@@ -118,6 +123,7 @@ pub(super) fn flush_copied_contents(source: &Path, target: &Path) -> Result<(), 
     }
     let pairs = files
         .into_iter()
+        .filter(|file| !kept.iter().any(|kept| file.starts_with(kept)))
         .map(|file| {
             let copy = counterpart(&file, source, target);
             (file, copy)
@@ -967,19 +973,20 @@ mod tests {
         };
         fs::write(target.join("only-in-target.txt"), b"other").unwrap();
         let _unrelated = hold(&target.join("only-in-target.txt"), 0);
-        flush_copied_contents(&source, &target).expect("flush copied files only");
+        flush_copied_contents(&source, &target, &[]).expect("flush copied files only");
 
         // Same size and time, but the data was lost and the file cannot be flushed.
         let damaged = target.join("子目录/文档.docx");
         overwrite_keeping_shape(&damaged, &[0u8; 8]);
         let _held = hold(&damaged, FILE_SHARE_READ);
-        flush_copied_contents(&source, &target).expect_err("unconfirmed copy must be reported");
+        flush_copied_contents(&source, &target, &[])
+            .expect_err("unconfirmed copy must be reported");
         assert_eq!(
             fs::read(source.join("子目录/文档.docx")).unwrap(),
             b"document"
         );
 
-        flush_copied_contents(&root.join("missing"), &target).expect("nothing to migrate");
+        flush_copied_contents(&root.join("missing"), &target, &[]).expect("nothing to migrate");
         drop((_unrelated, _held));
         let _ = fs::remove_dir_all(root);
     }

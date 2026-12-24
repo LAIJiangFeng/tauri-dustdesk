@@ -277,7 +277,9 @@ export function SettingsPage() {
       migrationInFlightRef.current = true
       const snapshot = await updateRuntimeDirectory(target, selected)
       setSearchPathsDraft(snapshot.settings.search_paths)
-      setDirectorySuccess(`${runtimeDirectoryLabel(target)}已修改`)
+      // The backend uses a subfolder when the selected folder already has content.
+      const directory = { data: snapshot.data_dir, organizer: snapshot.organizer_root, launchers: snapshot.launchers_root }[target]
+      setDirectorySuccess(`${runtimeDirectoryLabel(target)}已修改为 ${directory}`)
     } catch (reason) {
       setDirectoryError(reason instanceof Error ? reason.message : String(reason))
     } finally {

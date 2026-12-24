@@ -2902,6 +2902,14 @@ fn copy_and_verify_runtime_migration(journal: &RuntimeMigrationJournal) -> Resul
         progress.begin_phase("verifying", bytes_total, files_total);
     });
     verify_runtime_migration_contents(journal)?;
+    // Later phases delete the old folder after a structure check, which cannot see lost data. So
+    // the copies must be on disk before the journal may record them as copied. A crash before that
+    // compares everything again.
+    report_runtime_migration_progress(|progress| progress.set_current("正在写入磁盘"));
+    for (source, target) in &pairs {
+        transfer_durability::flush_copied_contents(source, target)
+            .map_err(|error| format!("新目录未能写入磁盘，已保留旧目录：{error}"))?;
+    }
     report_runtime_migration_progress(RuntimeMigrationProgress::finish_phase);
     Ok(())
 }

@@ -105,6 +105,28 @@ pub(super) fn flush_copied_path(source: &Path, destination: &Path) -> Result<(),
         .map_err(|error| format!("写入磁盘失败 {}：{error}", destination.display()))
 }
 
+/// Writes the copies of everything below the folder `source` to disk. Unlike `flush_copied_path`
+/// it ignores items that exist only in `target`, which may be a folder already in use.
+pub(super) fn flush_copied_contents(source: &Path, target: &Path) -> Result<(), String> {
+    if super::same_path_for_move(source, target) {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    match collect_files(source, &mut files) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result.map_err(to_message)?,
+    }
+    let pairs = files
+        .into_iter()
+        .map(|file| {
+            let copy = counterpart(&file, source, target);
+            (file, copy)
+        })
+        .collect::<Vec<_>>();
+    flush_files(&pairs).into_iter().collect::<Result<(), _>>()?;
+    sync_path(target).map_err(|error| format!("写入磁盘失败 {}：{error}", target.display()))
+}
+
 /// Flushes the second path of every `(source, copy)` pair in parallel; results keep the order.
 /// The caller still has to call `sync_path` once.
 fn flush_files(pairs: &[(PathBuf, PathBuf)]) -> Vec<Result<(), String>> {
@@ -926,6 +948,39 @@ mod tests {
         assert_eq!(fs::read(root.join("taken 2.txt")).unwrap(), b"hidden");
         assert_eq!(fs::read(root.join("zeroed.txt")).unwrap(), b"good");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrated_contents_must_be_on_disk_but_other_target_files_are_ignored() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = test_root("contents");
+        let (source, target) = copied_tree(&root);
+        let hold = |path: &Path, share: u32| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(path)
+                .unwrap()
+        };
+        fs::write(target.join("only-in-target.txt"), b"other").unwrap();
+        let _unrelated = hold(&target.join("only-in-target.txt"), 0);
+        flush_copied_contents(&source, &target).expect("flush copied files only");
+
+        // Same size and time, but the data was lost and the file cannot be flushed.
+        let damaged = target.join("子目录/文档.docx");
+        overwrite_keeping_shape(&damaged, &[0u8; 8]);
+        let _held = hold(&damaged, FILE_SHARE_READ);
+        flush_copied_contents(&source, &target).expect_err("unconfirmed copy must be reported");
+        assert_eq!(
+            fs::read(source.join("子目录/文档.docx")).unwrap(),
+            b"document"
+        );
+
+        flush_copied_contents(&root.join("missing"), &target).expect("nothing to migrate");
+        drop((_unrelated, _held));
         let _ = fs::remove_dir_all(root);
     }
 }
